@@ -1,0 +1,411 @@
+"use client";
+
+import { useMemo, useState } from "react";
+import { equalSplit } from "@/lib/quota";
+import type { FormQuestion, LoadedForm, PlannedResponse, QuotaInput } from "@/lib/types";
+
+type TextRow = { text: string; count: number };
+
+function fillable(form: LoadedForm): FormQuestion[] {
+  return form.questions.flatMap((question) => {
+    if (question.kind === "matrix") return question.rows;
+    if (question.kind === "unsupported") return [];
+    return [question];
+  });
+}
+
+function kindLabel(question: FormQuestion): string {
+  if (question.kind === "single") return "اختيار واحد";
+  if (question.kind === "multi") return "اختيار متعدد";
+  if (question.kind === "text") return "نص";
+  if (question.kind === "rating") return "تقييم";
+  if (question.kind === "date") return "تاريخ";
+  if (question.kind === "ranking") return "ترتيب";
+  return "غير مدعوم";
+}
+
+async function postJson<T>(url: string, body: unknown): Promise<T> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = (await response.json()) as T & { error?: string };
+  if (!response.ok) {
+    throw new Error(data.error || "حدث خطأ.");
+  }
+  return data;
+}
+
+export default function HomePage() {
+  const [url, setUrl] = useState("");
+  const [form, setForm] = useState<LoadedForm | null>(null);
+  const [total, setTotal] = useState(10);
+  const [averageSeconds, setAverageSeconds] = useState(45);
+  const [options, setOptions] = useState<Record<string, Record<string, number>>>({});
+  const [texts, setTexts] = useState<Record<string, TextRow[]>>({});
+  const [dates, setDates] = useState<Record<string, string>>({});
+  const [plan, setPlan] = useState<PlannedResponse[] | null>(null);
+  const [realized, setRealized] = useState<Record<string, Record<string, number>>>({});
+  const [planAverage, setPlanAverage] = useState<number | null>(null);
+  const [confirmed, setConfirmed] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
+  const [sent, setSent] = useState(0);
+  const [failed, setFailed] = useState<string[]>([]);
+
+  const questions = useMemo(() => (form ? fillable(form) : []), [form]);
+
+  function seedDefaults(nextForm: LoadedForm, nextTotal: number) {
+    const nextOptions: Record<string, Record<string, number>> = {};
+    const nextTexts: Record<string, TextRow[]> = {};
+    const nextDates: Record<string, string> = {};
+    for (const question of fillable(nextForm)) {
+      if (question.kind === "single" || question.kind === "rating" || question.kind === "multi") {
+        const split =
+          question.kind === "multi"
+            ? question.options.map(() => nextTotal)
+            : equalSplit(nextTotal, question.options.length);
+        nextOptions[question.id] = Object.fromEntries(
+          question.options.map((option, index) => [option.id, split[index] ?? 0]),
+        );
+      }
+      if (question.kind === "text") {
+        nextTexts[question.id] = [
+          { text: question.required ? "إجابة" : "", count: question.required ? nextTotal : 0 },
+        ];
+      }
+      if (question.kind === "date") {
+        nextDates[question.id] = new Date().toISOString().slice(0, 10);
+      }
+    }
+    setOptions(nextOptions);
+    setTexts(nextTexts);
+    setDates(nextDates);
+  }
+
+  async function openForm() {
+    setBusy(true);
+    setError("");
+    setStatus("");
+    setPlan(null);
+    setSent(0);
+    setFailed([]);
+    try {
+      const data = await postJson<{ form: LoadedForm }>("/api/form", { url });
+      setForm(data.form);
+      seedDefaults(data.form, total);
+      setStatus(`تم فتح النموذج: ${data.form.title}`);
+    } catch (err) {
+      setForm(null);
+      setError(err instanceof Error ? err.message : "تعذر فتح النموذج.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function applyEqualSplit() {
+    if (!form) return;
+    seedDefaults(form, total);
+    setPlan(null);
+  }
+
+  function quotaPayload(): QuotaInput {
+    return { total, averageSeconds, options, texts, dates };
+  }
+
+  async function previewPlan() {
+    if (!form) return;
+    setBusy(true);
+    setError("");
+    setStatus("");
+    try {
+      const data = await postJson<{
+        plan: PlannedResponse[];
+        realized: Record<string, Record<string, number>>;
+        averageSeconds: number;
+      }>("/api/plan", { url, ...quotaPayload() });
+      setPlan(data.plan);
+      setRealized(data.realized);
+      setPlanAverage(data.averageSeconds);
+      setStatus("تم تجهيز الاستجابات العشوائية حسب الأعداد.");
+    } catch (err) {
+      setPlan(null);
+      setError(err instanceof Error ? err.message : "تعذر تجهيز الاستجابات.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitPlan() {
+    if (!plan || !confirmed) return;
+    setBusy(true);
+    setError("");
+    setFailed([]);
+    setSent(0);
+    const failures: string[] = [];
+    for (const response of plan) {
+      setStatus(`جارٍ إرسال الاستجابة ${response.index} من ${plan.length}...`);
+      try {
+        await postJson("/api/submit", {
+          url,
+          confirmed: true,
+          answers: response.answers,
+          startDate: response.startDate,
+          submitDate: response.submitDate,
+        });
+        setSent((value) => value + 1);
+      } catch (err) {
+        failures.push(
+          `الاستجابة ${response.index}: ${err instanceof Error ? err.message : "فشل الإرسال"}`,
+        );
+        setFailed([...failures]);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 350));
+    }
+    setBusy(false);
+    setStatus(
+      failures.length === 0
+        ? `تم إرسال ${plan.length} استجابة.`
+        : `اكتمل الإرسال مع ${failures.length} حالة فشل.`,
+    );
+  }
+
+  return (
+    <main>
+      <h1>تعبئة نماذج Microsoft Forms</h1>
+      <p className="lead">
+        هذه الأداة تعمل على جهازك فقط. الصق رابط نموذجك، وحدد العدد الكلي ومتوسط وقت الإجابة
+        بالثواني، ثم وزّع العدد على كل خيار. الأداة تجهّز إجابات عشوائية تحقق هذه الأعداد وترسلها
+        إلى النموذج.
+      </p>
+
+      <section className="card">
+        <label htmlFor="form-url">رابط النموذج</label>
+        <input
+          id="form-url"
+          type="url"
+          dir="ltr"
+          value={url}
+          onChange={(event) => setUrl(event.target.value)}
+          placeholder="https://forms.office.com/r/..."
+        />
+        <div className="actions">
+          <button type="button" onClick={openForm} disabled={busy || !url.trim()}>
+            فتح النموذج وقراءة الأسئلة
+          </button>
+        </div>
+      </section>
+
+      {form && (
+        <section className="card">
+          <h2>{form.title}</h2>
+          {form.description && <p className="lead">{form.description}</p>}
+          <div className="row">
+            <div>
+              <label htmlFor="total">العدد الكلي للاستجابات</label>
+              <input
+                id="total"
+                type="number"
+                min={1}
+                max={200}
+                value={total}
+                onChange={(event) => setTotal(Number(event.target.value))}
+              />
+            </div>
+            <div>
+              <label htmlFor="average">متوسط وقت الإجابة بالثواني</label>
+              <input
+                id="average"
+                type="number"
+                min={3}
+                max={3600}
+                value={averageSeconds}
+                onChange={(event) => setAverageSeconds(Number(event.target.value))}
+              />
+            </div>
+          </div>
+          <p className="small">
+            كل استجابة تأخذ مدة قريبة من هذا المتوسط، مع اختلاف بسيط حتى لا تتساوى الأزمنة.
+          </p>
+          <div className="actions">
+            <button type="button" className="secondary" onClick={applyEqualSplit}>
+              توزيع العدد بالتساوي على الخيارات
+            </button>
+          </div>
+          {form.warnings.length > 0 && (
+            <div className="warnings">
+              {form.warnings.map((warning) => (
+                <div key={warning}>{warning}</div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      {form &&
+        questions.map((question, index) => (
+          <section className="card question" key={question.id}>
+            <h3>
+              {index + 1}. {question.title}
+            </h3>
+            <div className="meta">
+              {kindLabel(question)} · {question.required ? "مطلوب" : "اختياري"}
+            </div>
+
+            {(question.kind === "single" || question.kind === "multi" || question.kind === "rating") &&
+              question.options.map((option) => (
+                <div className="option" key={option.id}>
+                  <span>{option.label}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={total}
+                    value={options[question.id]?.[option.id] ?? 0}
+                    onChange={(event) =>
+                      setOptions((current) => ({
+                        ...current,
+                        [question.id]: {
+                          ...(current[question.id] ?? {}),
+                          [option.id]: Number(event.target.value),
+                        },
+                      }))
+                    }
+                  />
+                </div>
+              ))}
+
+            {question.kind === "text" &&
+              (texts[question.id] ?? []).map((row, rowIndex) => (
+                <div className="option" key={`${question.id}-${rowIndex}`}>
+                  <input
+                    type="text"
+                    value={row.text}
+                    placeholder="نص الإجابة"
+                    onChange={(event) =>
+                      setTexts((current) => {
+                        const next = [...(current[question.id] ?? [])];
+                        next[rowIndex] = { ...next[rowIndex], text: event.target.value };
+                        return { ...current, [question.id]: next };
+                      })
+                    }
+                  />
+                  <input
+                    type="number"
+                    min={0}
+                    max={total}
+                    value={row.count}
+                    onChange={(event) =>
+                      setTexts((current) => {
+                        const next = [...(current[question.id] ?? [])];
+                        next[rowIndex] = { ...next[rowIndex], count: Number(event.target.value) };
+                        return { ...current, [question.id]: next };
+                      })
+                    }
+                  />
+                </div>
+              ))}
+
+            {question.kind === "text" && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() =>
+                  setTexts((current) => ({
+                    ...current,
+                    [question.id]: [...(current[question.id] ?? []), { text: "", count: 0 }],
+                  }))
+                }
+              >
+                إضافة نص إجابة
+              </button>
+            )}
+
+            {question.kind === "date" && (
+              <input
+                type="date"
+                value={dates[question.id] ?? ""}
+                onChange={(event) =>
+                  setDates((current) => ({ ...current, [question.id]: event.target.value }))
+                }
+              />
+            )}
+
+            {question.kind === "ranking" && (
+              <p className="small">يُعاد ترتيب الخيارات عشوائياً في كل استجابة.</p>
+            )}
+          </section>
+        ))}
+
+      {form && (
+        <section className="card">
+          <div className="actions">
+            <button type="button" onClick={previewPlan} disabled={busy}>
+              معاينة التوزيع العشوائي
+            </button>
+          </div>
+        </section>
+      )}
+
+      {plan && form && (
+        <section className="card">
+          <h2>المعاينة</h2>
+          <p>
+            عدد الاستجابات: {plan.length} · متوسط المدة المحسوب: {planAverage} ثانية
+          </p>
+          {questions
+            .filter((question) => realized[question.id])
+            .map((question) => (
+              <div className="preview-item" key={question.id}>
+                <strong>{question.title}</strong>
+                <div className="small">
+                  {Object.entries(realized[question.id]).map(([label, count]) => (
+                    <div key={label}>
+                      {label}: {count}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          <div className="preview-item">
+            <strong>عينة من أول استجابتين</strong>
+            {plan.slice(0, 2).map((response) => (
+              <p className="small" key={response.index}>
+                الاستجابة {response.index}: المدة {response.durationSeconds} ثانية
+              </p>
+            ))}
+          </div>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={confirmed}
+              onChange={(event) => setConfirmed(event.target.checked)}
+            />
+            <span>أؤكد أن هذا النموذج ملكي أو لدي إذن بتعبئته، وأوافق على إرسال هذه الاستجابات.</span>
+          </label>
+          <div className="actions">
+            <button type="button" onClick={submitPlan} disabled={busy || !confirmed}>
+              إرسال الاستجابات
+            </button>
+          </div>
+          {(busy || sent > 0) && (
+            <div className="progress">
+              <span style={{ width: `${Math.round((sent / plan.length) * 100)}%` }} />
+            </div>
+          )}
+        </section>
+      )}
+
+      {status && <div className="ok">{status}</div>}
+      {error && <div className="error">{error}</div>}
+      {failed.length > 0 && (
+        <div className="error">
+          {failed.map((item) => (
+            <div key={item}>{item}</div>
+          ))}
+        </div>
+      )}
+    </main>
+  );
+}
