@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { MAX_RESPONSES } from "@/lib/limits";
 import { equalSplit } from "@/lib/quota";
 import type { FormQuestion, LoadedForm, PlannedResponse, QuotaInput } from "@/lib/types";
 
@@ -12,6 +13,39 @@ function fillable(form: LoadedForm): FormQuestion[] {
     if (question.kind === "unsupported") return [];
     return [question];
   });
+}
+
+function questionSum(
+  question: FormQuestion,
+  options: Record<string, Record<string, number>>,
+  texts: Record<string, TextRow[]>,
+): number {
+  if (question.kind === "text") {
+    return (texts[question.id] ?? []).reduce((sum, row) => sum + (Number(row.count) || 0), 0);
+  }
+  return question.options.reduce(
+    (sum, option) => sum + (Number(options[question.id]?.[option.id]) || 0),
+    0,
+  );
+}
+
+function QuestionCounter({
+  sum,
+  total,
+  multi,
+  required,
+}: {
+  sum: number;
+  total: number;
+  multi: boolean;
+  required: boolean;
+}) {
+  const matches = multi ? (required ? sum >= total : true) : required ? sum === total : sum <= total;
+  return (
+    <div className={`counter ${matches ? "match" : "mismatch"}`}>
+      المجموع: {sum} من {total}
+    </div>
+  );
 }
 
 function kindLabel(question: FormQuestion): string {
@@ -209,7 +243,7 @@ export default function HomePage() {
                 id="total"
                 type="number"
                 min={1}
-                max={200}
+                max={MAX_RESPONSES}
                 value={total}
                 onChange={(event) => setTotal(Number(event.target.value))}
               />
@@ -334,6 +368,18 @@ export default function HomePage() {
 
             {question.kind === "ranking" && (
               <p className="small">يُعاد ترتيب الخيارات عشوائياً في كل استجابة.</p>
+            )}
+
+            {(question.kind === "single" ||
+              question.kind === "multi" ||
+              question.kind === "rating" ||
+              question.kind === "text") && (
+              <QuestionCounter
+                sum={questionSum(question, options, texts)}
+                total={total}
+                multi={question.kind === "multi"}
+                required={question.required}
+              />
             )}
           </section>
         ))}

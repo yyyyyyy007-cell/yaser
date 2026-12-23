@@ -131,6 +131,16 @@ button:disabled {
   line-height: 1.6;
 }
 
+.counter {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  font-weight: 700;
+}
+
+.counter.match { background: #e8f6ee; color: var(--ok); }
+.counter.mismatch { background: var(--warn-bg); color: var(--warn); }
+
 .warnings { background: var(--warn-bg); color: var(--warn); }
 .error { background: #fdecec; color: var(--danger); }
 .ok { background: #e8f6ee; color: var(--ok); }
