@@ -3,6 +3,13 @@
 import { useMemo, useState } from "react";
 import { MAX_RESPONSES } from "@/lib/limits";
 import { equalSplit } from "@/lib/quota";
+import {
+  detectReversedScale,
+  isScoredQuestion,
+  optionScore,
+  scoreReport,
+  type ScoreReport,
+} from "@/lib/score";
 import type { FormQuestion, LoadedForm, PlannedResponse, QuotaInput } from "@/lib/types";
 
 type TextRow = { text: string; count: number };
@@ -48,6 +55,24 @@ function QuestionCounter({
   );
 }
 
+function LiveQuestionPercent({
+  form,
+  questionId,
+  options,
+  reverseScale,
+}: {
+  form: LoadedForm;
+  questionId: string;
+  options: Record<string, Record<string, number>>;
+  reverseScale: boolean;
+}) {
+  const report = scoreReport(form, options, reverseScale).questions.find(
+    (question) => question.questionId === questionId,
+  );
+  if (!report) return null;
+  return <p className="small">نسبة السؤال: {report.percent}%</p>;
+}
+
 function kindLabel(question: FormQuestion): string {
   if (question.kind === "single") return "اختيار واحد";
   if (question.kind === "multi") return "اختيار متعدد";
@@ -76,6 +101,10 @@ export default function HomePage() {
   const [form, setForm] = useState<LoadedForm | null>(null);
   const [total, setTotal] = useState(10);
   const [averageSeconds, setAverageSeconds] = useState(45);
+  const [fillMode, setFillMode] = useState<"manual" | "percent">("manual");
+  const [targetPercent, setTargetPercent] = useState(85);
+  const [reverseScale, setReverseScale] = useState(false);
+  const [scores, setScores] = useState<ScoreReport | null>(null);
   const [options, setOptions] = useState<Record<string, Record<string, number>>>({});
   const [texts, setTexts] = useState<Record<string, TextRow[]>>({});
   const [dates, setDates] = useState<Record<string, string>>({});
@@ -130,6 +159,8 @@ export default function HomePage() {
       const data = await postJson<{ form: LoadedForm }>("/api/form", { url });
       setForm(data.form);
       seedDefaults(data.form, total);
+      setReverseScale(detectReversedScale(data.form));
+      setScores(null);
       setStatus(`تم فتح النموذج: ${data.form.title}`);
     } catch (err) {
       setForm(null);
@@ -149,7 +180,7 @@ export default function HomePage() {
     return { total, averageSeconds, options, texts, dates };
   }
 
-  async function previewPlan() {
+  async function previewPlan(mode: "counts" | "target" = "counts") {
     if (!form) return;
     setBusy(true);
     setError("");
@@ -159,11 +190,25 @@ export default function HomePage() {
         plan: PlannedResponse[];
         realized: Record<string, Record<string, number>>;
         averageSeconds: number;
-      }>("/api/plan", { url, ...quotaPayload() });
+        options: Record<string, Record<string, number>>;
+        scores: ScoreReport;
+      }>("/api/plan", {
+        url,
+        ...quotaPayload(),
+        mode,
+        targetPercent,
+        reverseScale,
+      });
+      if (mode === "target") setOptions(data.options);
       setPlan(data.plan);
       setRealized(data.realized);
       setPlanAverage(data.averageSeconds);
-      setStatus("تم تجهيز الاستجابات العشوائية حسب الأعداد.");
+      setScores(data.scores);
+      setStatus(
+        mode === "target"
+          ? "تم توزيع الاستجابات عشوائياً حسب النسبة المطلوبة."
+          : "تم تجهيز الاستجابات العشوائية حسب الأعداد.",
+      );
     } catch (err) {
       setPlan(null);
       setError(err instanceof Error ? err.message : "تعذر تجهيز الاستجابات.");
@@ -211,8 +256,7 @@ export default function HomePage() {
       <h1>تعبئة نماذج Microsoft Forms</h1>
       <p className="lead">
         هذه الأداة تعمل على جهازك فقط. الصق رابط نموذجك، وحدد العدد الكلي ومتوسط وقت الإجابة
-        بالثواني، ثم وزّع العدد على كل خيار. الأداة تجهّز إجابات عشوائية تحقق هذه الأعداد وترسلها
-        إلى النموذج.
+        بالثواني. بعدها اختر إما إدخال أعداد خيارات الأسئلة بنفسك، أو إدخال النسبة الكلية للاستبانة.
       </p>
 
       <section className="card">
@@ -264,10 +308,63 @@ export default function HomePage() {
             كل استجابة تأخذ مدة قريبة من هذا المتوسط، مع اختلاف بسيط حتى لا تتساوى الأزمنة.
           </p>
           <div className="actions">
-            <button type="button" className="secondary" onClick={applyEqualSplit}>
-              توزيع العدد بالتساوي على الخيارات
+            <button
+              type="button"
+              className={fillMode === "manual" ? "" : "secondary"}
+              onClick={() => {
+                setFillMode("manual");
+                setPlan(null);
+              }}
+            >
+              إدخال أعداد الخيارات
+            </button>
+            <button
+              type="button"
+              className={fillMode === "percent" ? "" : "secondary"}
+              onClick={() => {
+                setFillMode("percent");
+                setPlan(null);
+              }}
+            >
+              النسبة الكلية للاستبانة
             </button>
           </div>
+          {fillMode === "percent" && (
+            <>
+              <div className="row" style={{ marginTop: 12 }}>
+                <div>
+                  <label htmlFor="target">النسبة المطلوبة للاستبانة %</label>
+                  <input
+                    id="target"
+                    type="number"
+                    min={20}
+                    max={100}
+                    value={targetPercent}
+                    onChange={(event) => setTargetPercent(Number(event.target.value))}
+                  />
+                </div>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={reverseScale}
+                    onChange={(event) => setReverseScale(event.target.checked)}
+                  />
+                  <span>عكس الدرجات: الخيار الأول = 1 والأخير = 5</span>
+                </label>
+              </div>
+              <p className="small">
+                أسئلة التدرج من 5 إلى 1 تُحسب بهذا الشكل: نسبة السؤال = مجموع الدرجات ÷ (عدد
+                الاستجابات × 5) × 100، والنسبة العامة هي متوسط نسب الأسئلة.
+              </p>
+            </>
+          )}
+          {fillMode === "manual" && (
+            <div className="actions">
+              <button type="button" className="secondary" onClick={applyEqualSplit}>
+                توزيع العدد بالتساوي على الخيارات
+              </button>
+            </div>
+          )}
           {form.warnings.length > 0 && (
             <div className="warnings">
               {form.warnings.map((warning) => (
@@ -291,11 +388,17 @@ export default function HomePage() {
             {(question.kind === "single" || question.kind === "multi" || question.kind === "rating") &&
               question.options.map((option) => (
                 <div className="option" key={option.id}>
-                  <span>{option.label}</span>
+                  <span>
+                    {option.label}
+                    {isScoredQuestion(question) && optionScore(question, option.id, reverseScale)
+                      ? ` · درجة ${optionScore(question, option.id, reverseScale)}`
+                      : ""}
+                  </span>
                   <input
                     type="number"
                     min={0}
                     max={total}
+                    readOnly={fillMode === "percent"}
                     value={options[question.id]?.[option.id] ?? 0}
                     onChange={(event) =>
                       setOptions((current) => ({
@@ -381,15 +484,38 @@ export default function HomePage() {
                 required={question.required}
               />
             )}
+            {form && isScoredQuestion(question) && (
+              <LiveQuestionPercent
+                form={form}
+                questionId={question.id}
+                options={options}
+                reverseScale={reverseScale}
+              />
+            )}
           </section>
         ))}
+
+      {form && scoreReport(form, options, reverseScale).overallPercent !== null && (
+        <section className="card">
+          <strong>
+            النسبة العامة الحالية: {scoreReport(form, options, reverseScale).overallPercent}%
+          </strong>
+          <p className="small">المطلوب: {targetPercent}%</p>
+        </section>
+      )}
 
       {form && (
         <section className="card">
           <div className="actions">
-            <button type="button" onClick={previewPlan} disabled={busy}>
-              معاينة التوزيع العشوائي
-            </button>
+            {fillMode === "manual" ? (
+              <button type="button" onClick={() => previewPlan("counts")} disabled={busy}>
+                معاينة التوزيع العشوائي
+              </button>
+            ) : (
+              <button type="button" onClick={() => previewPlan("target")} disabled={busy}>
+                توزيع عشوائي حسب النسبة
+              </button>
+            )}
           </div>
         </section>
       )}
@@ -400,6 +526,19 @@ export default function HomePage() {
           <p>
             عدد الاستجابات: {plan.length} · متوسط المدة المحسوب: {planAverage} ثانية
           </p>
+          {scores?.overallPercent !== null && scores && (
+            <div className="preview-item">
+              <strong>نسب الأسئلة قبل الإرسال</strong>
+              {scores.questions.map((question) => (
+                <div className="small" key={question.questionId}>
+                  {question.title}: {question.percent}%
+                </div>
+              ))}
+              <p>
+                متوسط النسب: {scores.overallPercent}% · المطلوب: {targetPercent}%
+              </p>
+            </div>
+          )}
           {questions
             .filter((question) => realized[question.id])
             .map((question) => (

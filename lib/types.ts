@@ -25,6 +25,7 @@ export interface FormQuestion {
   multiline: boolean;
   minRating: number;
   maxRating: number;
+  scale?: boolean;
   unsupportedReason?: string;
 }
 

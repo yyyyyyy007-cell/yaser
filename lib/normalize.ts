@@ -211,6 +211,7 @@ export function normalizeLoadedForm(payload: unknown, responseUrl: string): Load
     child.options = parent.options;
     child.required = parent.required || child.required;
     child.kind = "single";
+    child.scale = true;
     parent.rows.push(child);
   }
 
